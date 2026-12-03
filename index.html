@@ -173,6 +173,20 @@ table{width:100%;border-collapse:collapse;font-size:.92rem}td,th{padding:6px;bor
   </details>
 </div>
 
+<div class="card">
+  <details id="expBox"><summary>Explorer (advanced)</summary>
+    <p class="sub">Shows every characteristic on the shifter. Reading and watching are safe. <b>Watch</b> logs any value that changes, so you can see what the remote does when you press its buttons.</p>
+    <div class="row"><button id="expReadAll">Read all</button><button id="expWatch">Start watching</button></div>
+    <table id="expTbl" style="margin-top:10px;font-size:.8rem"></table>
+    <div style="margin-top:12px" class="k">Raw write (only use values I've sent you)</div>
+    <div class="row" style="margin-top:6px">
+      <select id="expWChar" style="flex:1;min-width:0"></select>
+      <input id="expWVal" placeholder="hex, e.g. 01" style="flex:1;min-width:0;font:inherit;padding:8px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--fg)">
+      <button id="expWBtn" class="warn">Write</button>
+    </div>
+  </details>
+</div>
+
 </div>
 
 <div class="card">
@@ -197,6 +211,7 @@ const CH = {
 const uuidOf = k => k==='RemoteFirmwareVersion' ? '0000a01c-0000-1000-8000-00805f9b34fb' : U(CH[k][0].toUpperCase());
 const PWM_MIN=1000, PWM_MAX=2000;
 
+let allChars=[], expVals={}, expTimer=null;
 let dev=null, chars={}, st={}, queue=Promise.resolve(), wizard=null, cable=null, backup=null;
 const $=id=>document.getElementById(id);
 const log=m=>{const l=$('log'); l.textContent+=new Date().toLocaleTimeString()+'  '+m+'\n'; l.scrollTop=l.scrollHeight;};
@@ -256,6 +271,7 @@ $('btnConnect').onclick=async()=>{
     const list=await svc.getCharacteristics(); chars={};
     const byUuid={}; list.forEach(c=>byUuid[c.uuid.toLowerCase()]=c);
     for(const k in CH){ const c=byUuid[uuidOf(k)]; if(c) chars[k]=c; }
+    allChars=list; expInit();
     log(`Connected. ${list.length} characteristics; mapped ${Object.keys(chars).length}/${Object.keys(CH).length}`);
     list.forEach(c=>log('  '+c.uuid));
     $('connState').innerHTML='Connected to <b>'+(dev.name||'shifter')+'</b>';
@@ -264,7 +280,7 @@ $('btnConnect').onclick=async()=>{
   }catch(e){ log('ERR '+e); $('connState').textContent='Connection failed: '+e.message; }
 };
 $('btnDisconnect').onclick=()=>dev&&dev.gatt.connected&&dev.gatt.disconnect();
-function onDisc(){ log('Disconnected'); $('connState').textContent='Disconnected.'; $('btnConnect').classList.remove('hide'); $('btnDisconnect').classList.add('hide'); $('ui').classList.add('hide'); chars={}; queue=Promise.resolve(); }
+function onDisc(){ log('Disconnected'); if(expTimer){clearInterval(expTimer); expTimer=null; $('expWatch').textContent='Start watching';} $('connState').textContent='Disconnected.'; $('btnConnect').classList.remove('hide'); $('btnDisconnect').classList.add('hide'); $('ui').classList.add('hide'); chars={}; queue=Promise.resolve(); }
 
 const major=()=>{const m=/(\d+)\.(\d+)/.exec(st.ShifterFirmwareVersion||''); return m?+m[1]:0;};
 async function readAll(){
@@ -299,7 +315,11 @@ function render(){
   if(s.LowPowerMode!==undefined) $('setLpm').checked=s.LowPowerMode===1;
   for(const [sel,key] of [['qsUp','QuickShiftUp'],['qsDown','QuickShiftDown']]){const e=$(sel); if(!e.options.length) for(let i=0;i<=4;i++) e.innerHTML+=`<option>${i}</option>`; if(s[key]!==undefined) e.value=s[key];}
   if(s.QuickShiftState!==undefined) $('qsOn').checked=s.QuickShiftState===1;
-  if(s.QuickShiftDelay!==undefined){$('qsDelay').value=s.QuickShiftDelay; $('lblQsDelay').textContent=s.QuickShiftDelay;}
+  if(s.QuickShiftDelay!==undefined){
+    // 0xFFFF (-1) = never set on the shifter; the original app defaulted to 200 ms
+    const d=(s.QuickShiftDelay>=200&&s.QuickShiftDelay<=600)?s.QuickShiftDelay:null;
+    $('qsDelay').value=d??200; $('lblQsDelay').textContent=d??'not set (200)';
+  }
   $('cOvershoot').classList.toggle('hide', /0\.26$/.test((s.ShifterFirmwareVersion||'').match(/\d+\.\d+/)?.[0]||''));
   if(s.OvershootEnable!==undefined) $('osOn').checked=s.OvershootEnable===1;
   for(const [id,lbl,key] of [['osDD','lblOsDD','OvershootDownDistance'],['osDT','lblOsDT','OvershootDownDelay'],['osUD','lblOsUD','OvershootUpDistance'],['osUT','lblOsUT','OvershootUpDelay']])
@@ -401,6 +421,52 @@ $('cabDone').onclick=()=>guard(async()=>{
   $('cabDone').classList.add('hide'); $('cabStart').classList.remove('hide');
 });
 $('btnPair').onclick=async()=>{ if(!confirm('Put the shifter into remote pairing mode? This disconnects the page.')) return; await write('Mode',1); };
+// ---- Explorer ----
+const shortId=u=>u.startsWith('0001a020-8086')?'a020*':u.slice(4,8);
+const nameOf=u=>{for(const k in CH) if(uuidOf(k)===u) return k; return ({a004:'? (Function/UnitID/Shift)',a005:'? (Function/UnitID/Shift)',a006:'? (Function/UnitID/Shift)',a019:'? unknown','a020*':'SavedWheelFlag'})[shortId(u)]||'?';};
+const props=c=>{const p=c.properties; return [p.read&&'R',p.write&&'W',p.writeWithoutResponse&&'w',p.notify&&'N',p.indicate&&'I'].filter(Boolean).join('');};
+function expInit(){
+  const t=$('expTbl'); t.innerHTML='<tr><th>ID</th><th>Name</th><th>Props</th><th>Value (hex)</th></tr>';
+  const sel=$('expWChar'); sel.innerHTML='';
+  allChars.forEach(c=>{
+    const id=shortId(c.uuid);
+    t.innerHTML+=`<tr><td>${id}</td><td>${nameOf(c.uuid)}</td><td>${props(c)}</td><td id="ev_${id.replace('*','x')}">–</td></tr>`;
+    if(c.properties.write||c.properties.writeWithoutResponse) sel.innerHTML+=`<option value="${c.uuid}">${id} ${nameOf(c.uuid)}</option>`;
+    if(c.properties.notify||c.properties.indicate){
+      c.addEventListener('characteristicvaluechanged',e=>{const h=hex(e.target.value); log(`N ${id} ${nameOf(c.uuid)} → [${h}]`); expSet(id,h);});
+    }
+  });
+}
+function expSet(id,h){ const e=$('ev_'+id.replace('*','x')); if(e) e.textContent=h; }
+async function expReadOne(c,onlyChanges){
+  if(!c.properties.read) return;
+  const id=shortId(c.uuid);
+  try{ const h=hex(await c.readValue());
+    if(!onlyChanges || (expVals[id]!==undefined && expVals[id]!==h)) log(`${onlyChanges?'CHANGED':'R'} ${id} ${nameOf(c.uuid)} = [${h}]${onlyChanges?'  (was ['+expVals[id]+'])':''}`);
+    expVals[id]=h; expSet(id,h);
+  }catch(e){ log(`ERR ${id}: ${e.message}`); }
+}
+$('expReadAll').onclick=()=>{ allChars.forEach(c=>q(()=>expReadOne(c,false))); };
+$('expWatch').onclick=async()=>{
+  if(expTimer){ clearInterval(expTimer); expTimer=null; $('expWatch').textContent='Start watching';
+    for(const c of allChars) if(c.properties.notify||c.properties.indicate) await q(()=>c.stopNotifications().catch(()=>{}));
+    log('Watch stopped'); return; }
+  log('Watch started: press the remote buttons now (slowly, a few seconds apart)');
+  for(const c of allChars){ await q(()=>expReadOne(c,false)); if(c.properties.notify||c.properties.indicate) await q(()=>c.startNotifications().then(()=>log('  notify on '+shortId(c.uuid))).catch(e=>log('  notify failed '+shortId(c.uuid)+': '+e.message))); }
+  // poll readable chars (skip slow/static ones) to catch changes even without notifications
+  const skip=new Set(['a01b','a01c','a01d']);
+  expTimer=setInterval(()=>{ if(busy) return; allChars.filter(c=>!skip.has(shortId(c.uuid))).forEach(c=>q(()=>expReadOne(c,true))); },1500);
+  $('expWatch').textContent='Stop watching';
+};
+$('expWBtn').onclick=async()=>{
+  const c=allChars.find(x=>x.uuid===$('expWChar').value); const s=$('expWVal').value.replace(/[^0-9a-f]/gi,'');
+  if(!c||!s||s.length%2){ alert('Pick a characteristic and enter an even number of hex digits'); return; }
+  const bytes=new Uint8Array(s.match(/../g).map(h=>parseInt(h,16)));
+  if(!confirm(`Write [${hex(bytes)}] to ${shortId(c.uuid)} ${nameOf(c.uuid)}?`)) return;
+  await q(async()=>{ try{ if(c.properties.write) await c.writeValueWithResponse(bytes); else await c.writeValueWithoutResponse(bytes); log(`RAW W ${shortId(c.uuid)} ← [${hex(bytes)}]`);}catch(e){log('ERR raw write: '+e.message);} });
+  await q(()=>expReadOne(c,false));
+};
+
 $('mRead').onclick=()=>{read('ShiftCounter'); read('Odometer'); read('LastResetDate');};
 $('mReset').onclick=async()=>{
   await read('ShiftCounter'); await read('Odometer');
